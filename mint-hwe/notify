@@ -1,0 +1,5 @@
+#!/bin/sh
+k=$(uname -r)
+dir=/var/lib/cm749-updates/$k
+[ -s "$dir/failure" ] || exit 0
+exec notify-send --urgency=critical "Xbox Bluetooth fix unavailable on $k" "Check $dir/build.log, then retry with sudo /usr/local/lib/cm749-updates/rebuild $k retry."

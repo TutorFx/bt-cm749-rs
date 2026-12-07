@@ -1,0 +1,95 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+set -euo pipefail
+
+src=$(cd -- "$(dirname -- "$0")" && pwd)
+base=/usr/local/lib/cm749-updates
+state=/var/lib/cm749-updates
+drop=/etc/systemd/system/bluetooth.service.d/cm749.conf
+desktop=/etc/xdg/autostart/cm749-status.desktop
+hooks=(/etc/kernel/{postinst.d,header_postinst.d,postrm.d}/cm749)
+k=$(uname -r)
+fail() { echo "$*" >&2; exit 1; }
+[[ $EUID = 0 ]] || fail "Run with sudo."
+
+case "${1:-}" in
+install)
+    source /etc/os-release
+    [[ ${ID:-} == linuxmint && ${UBUNTU_CODENAME:-} == noble ]] || fail "This installer targets Linux Mint on Ubuntu Noble."
+    [[ $k =~ ^[0-9]+\.[0-9]+\.[0-9]+-[0-9]+-generic$ ]] || fail "Expected an Ubuntu generic kernel."
+    found=0
+    for usb in /sys/bus/usb/devices/*; do
+        [[ -r $usb/idVendor && -r $usb/idProduct && -r $usb/bcdDevice ]] || continue
+        if [[ $(<"$usb/idVendor") == 33fa && $(<"$usb/idProduct") == 0010 && $(<"$usb/bcdDevice") == 8891 ]]; then found=1; break; fi
+    done
+    [[ $found == 1 ]] || fail "Plug in the CM749 with USB ID 33fa:0010 and bcdDevice 88.91."
+    if [[ -d /sys/firmware/efi ]]; then
+        sb=$(LC_ALL=C mokutil --sb-state) || fail "Could not check Secure Boot."
+        [[ $sb == *"SecureBoot disabled"* ]] || fail "This procedure installs unsigned modules and requires Secure Boot disabled."
+    fi
+    for path in "$base" "$drop" "$desktop" "${hooks[@]}" "/etc/bluetooth/cm749/$k/main.conf" "/lib/modules/$k/updates/cm749-auto"; do
+        [[ ! -e $path && ! -L $path ]] || fail "Existing installation or override at $path. See the guide before proceeding."
+    done
+    for module in bluetooth btusb; do
+        [[ $(modinfo -k "$k" -n "$module") == */kernel/* ]] || fail "Remove the existing $module override before installing."
+    done
+    [[ -s /lib/modules/$k/build/Module.symvers ]] || fail "Install linux-headers-$k first."
+    install -d -m 755 "$base"
+    touch "$base/.public-install"
+    install -m 755 "$src"/{cm749,rebuild,notify} "$base/"
+    install -m 644 "$src"/{cm749.patch,cm749-status.desktop} "$base/"
+    python3 - "$base/main.conf" <<'PY'
+import configparser
+from pathlib import Path
+import sys
+
+config = configparser.ConfigParser(interpolation=None, delimiters=("=",))
+config.optionxform = str
+with open("/etc/bluetooth/main.conf") as current:
+    config.read_file(current)
+for section, settings in {
+    "General": {"ControllerMode": "dual", "Privacy": "device"},
+    "LE": {"MinConnectionInterval": "6", "MaxConnectionInterval": "6",
+           "ConnectionLatency": "0", "ConnectionSupervisionTimeout": "300"},
+}.items():
+    if not config.has_section(section):
+        config.add_section(section)
+    for key, value in settings.items():
+        config.set(section, key, value)
+with Path(sys.argv[1]).open("x") as target:
+    config.write(target)
+PY
+    install -D -m 644 "$src/cm749.conf" "$drop"
+    for hook in "${hooks[@]}"; do ln -s "$base/cm749" "$hook"; done
+    ln -s "$base/cm749-status.desktop" "$desktop"
+    install -d "$state/$k"
+    "$base/rebuild" "$k" retry 2>&1 | tee -a "$state/$k/build.log"
+    echo "Reboot to load the CM749 modules."
+    ;;
+uninstall)
+    [[ -f $base/.public-install ]] || fail "No installation owned by this setup script."
+    if [[ -e $drop ]]; then
+        cmp -s "$src/cm749.conf" "$drop" || fail "Inspect the modified $drop before removing it."
+        rm -- "$drop"
+    fi
+    for hook in "${hooks[@]}"; do
+        if [[ $(readlink "$hook" || true) == "$base/cm749" ]]; then rm -- "$hook"; fi
+    done
+    if [[ $(readlink "$desktop" || true) == "$base/cm749-status.desktop" ]]; then rm -- "$desktop"; fi
+    # Refresh boot images even on a retry after an earlier initramfs failure.
+    for entry in "$state"/*; do
+        [[ -d $entry ]] || continue
+        abi=${entry##*/}
+        [[ $abi =~ ^[0-9]+\.[0-9]+\.[0-9]+-[0-9]+-generic$ ]] || continue
+        "$base/rebuild" "$abi" remove
+        if [[ -d /lib/modules/$abi/kernel ]]; then
+            depmod -a "$abi"
+            if [[ -f /boot/initrd.img-$abi ]]; then update-initramfs -u -k "$abi"; fi
+        fi
+    done
+    rm -f -- "$base"/{cm749,rebuild,notify,cm749.patch,cm749-status.desktop,main.conf,.public-install}
+    rmdir "$base"
+    echo "Reboot to use the distribution modules and the original BlueZ configuration."
+    ;;
+*) fail "Usage: sudo $0 install|uninstall" ;;
+esac

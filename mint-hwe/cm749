@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+k=${1:?missing kernel release}
+case "$k" in *[!0-9a-z.-]*|'') exit 1 ;; *-generic) ;; *) exit 0 ;; esac
+case "$0" in */postrm.d/*) exec /usr/local/lib/cm749-updates/rebuild "$k" remove ;; esac
+dir=/var/lib/cm749-updates/$k
+mkdir -p "$dir"
+# Keep a diagnostic log without making a Bluetooth failure block the OS upgrade.
+if ! /usr/local/lib/cm749-updates/rebuild "$k" hook >>"$dir/build.log" 2>&1; then
+    echo "CM749 hook error for $k. See $dir/build.log" > "$dir/failure"
+fi
+if [ -f "$dir/failure" ]; then cat "$dir/failure" >&2; fi
+exit 0

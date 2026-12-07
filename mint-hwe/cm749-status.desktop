@@ -1,0 +1,5 @@
+[Desktop Entry]
+Type=Application
+Name=Xbox Bluetooth driver status
+Exec=/usr/local/lib/cm749-updates/notify
+NoDisplay=true

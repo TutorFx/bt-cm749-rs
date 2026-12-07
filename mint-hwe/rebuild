@@ -1,0 +1,150 @@
+#!/usr/bin/python3
+"""Build the CM749 overrides from the exact Ubuntu source for one Mint kernel."""
+import fcntl
+import hashlib
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess as sp
+import sys
+import tempfile
+
+BASE = Path("/usr/local/lib/cm749-updates")
+STATE = Path("/var/lib/cm749-updates")
+DROPIN = Path("/etc/systemd/system/bluetooth.service.d/cm749.conf")
+NAMES = ("bluetooth", "btusb")
+STOCK = ("net/bluetooth/bluetooth", "drivers/bluetooth/btusb")
+
+def output(*args):
+    return sp.check_output(args, text=True).strip()
+
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+def pkg(name):
+    fields = output("dpkg-query", "-W", "-f=${db:Status-Status} ${source:Package} ${source:Version}", name).split()
+    if len(fields) != 3 or fields[0] not in ("installed", "unpacked", "half-configured", "triggers-awaited", "triggers-pending"):
+        raise ValueError(f"{name} must be installed before building")
+    return fields[1:]
+
+def stock_file(root, stem):
+    files = [p for p in (root/"kernel").glob(stem + ".ko*") if p.name.endswith((".ko", ".ko.zst", ".ko.xz", ".ko.gz"))]
+    if len(files) != 1:
+        raise ValueError(f"Expected one stock {stem} in {root}")
+    return files[0]
+
+def build(k, root, vendor, version, stock, tmp):
+    run = lambda *args: sp.run(args, cwd=tmp, check=True)
+    run("apt-get", "-o", "Acquire::Retries=2", "-o", "Acquire::http::Timeout=30", "-o", "Acquire::https::Timeout=30", "source", "--download-only", "--only-source", f"{vendor}={version}")
+    dsc, = tmp.glob("*.dsc")
+    run("dpkg-source", "--no-check", "-x", dsc, "tree")  # APT authenticated the source archive.
+    tree = tmp/"tree"
+    hdr = Path("include/net/bluetooth/hci.h")
+    if (tree/hdr).read_bytes() != (root/"build"/hdr).read_bytes():
+        raise ValueError("Ubuntu source and target Bluetooth headers differ")
+    run("patch", "--batch", "--forward", "--fuzz=0", "-d", tree, "-p1", "-i", BASE/"cm749.patch")
+    inc = tmp/"override"
+    (inc/hdr.relative_to("include")).parent.mkdir(parents=True)
+    shutil.copyfile(tree/hdr, inc/hdr.relative_to("include"))
+    syms = {row[1]: row[0] for line in (root/"build/Module.symvers").read_text().splitlines() if (row := line.split())}
+    for name, stem, original in zip(NAMES, STOCK, stock):
+        src = tree/Path(stem).parent
+        run("make", "-s", "-j4", "-C", root/"build", f"M={src}", f"NOSTDINC_FLAGS=-I{inc}", name+".ko")
+        ko = src/(name+".ko")
+        if output("modinfo", "-F", "vermagic", ko) != output("modinfo", "-F", "vermagic", original):
+            raise ValueError(f"{name}: kernel build flags do not match {k}")
+        for line in output("modprobe", "--show-modversions", ko).splitlines():
+            crc, symbol = line.split()
+            if syms.get(symbol) != crc:
+                raise ValueError(f"{name}: incompatible symbol {symbol}")
+        if name == "bluetooth" and set(output("modprobe", "--show-exports", ko).splitlines()) != set(output("modprobe", "--show-exports", original).splitlines()):
+            raise ValueError("Bluetooth core exported ABI differs from stock")
+        shutil.copyfile(ko, tmp/(name+".ko"))
+
+def main(k, mode):
+    state = STATE/k
+    state.mkdir(parents=True, exist_ok=True)
+    with (state/"lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        root = Path("/lib/modules")/k
+        dest = root/"updates/cm749-auto"
+        conf = Path("/etc/bluetooth/cm749")/k/"main.conf"
+        failure = state/"failure"
+        def clean():
+            if conf.is_symlink() and conf.readlink() == BASE/"main.conf":
+                conf.unlink()
+                if not any(conf.parent.iterdir()):
+                    conf.parent.rmdir()
+            if (dest/".cm749").is_file():
+                shutil.rmtree(dest)
+        if mode == "remove":
+            clean()
+            failure.unlink(missing_ok=True)
+            return
+        if not DROPIN.is_file():  # Respect the existing stock rollback.
+            return
+        try:
+            if not (root/"build/Module.symvers").is_file():
+                raise ValueError(f"waiting for linux-headers-{k}; its install hook will retry")
+            vendor, version = pkg("linux-headers-"+k)
+            if pkg("linux-modules-"+k) != [vendor, version]:
+                raise ValueError("kernel modules and headers have different source versions")
+            stock = [stock_file(root, stem) for stem in STOCK]
+            identity = [version, digest(BASE/"cm749.patch"), *(digest(p) for p in stock)]
+            files = [dest/(n+".ko") for n in NAMES]
+            marker = dest/".cm749"
+
+            def selected():
+                return all(Path(output("modinfo", "-k", k, "-n", n)).resolve() == p.resolve()
+                           for n, p in zip(NAMES, files))
+
+            managed_config = conf.is_symlink() and conf.readlink() == BASE/"main.conf"
+            if mode != "check" and managed_config and marker.is_file() and all(p.is_file() for p in files):
+                if marker.read_text().splitlines() == identity + [digest(p) for p in files] and selected():
+                    failure.unlink(missing_ok=True)
+                    return
+            with tempfile.TemporaryDirectory(prefix="cm749-", dir="/var/tmp") as tmpname:
+                tmp = Path(tmpname)
+                build(k, root, vendor, version, stock, tmp)
+                if mode == "check":
+                    return
+                if (dest.exists() and not marker.is_file()) or (os.path.lexists(conf) and not managed_config):
+                    raise ValueError("existing Bluetooth override is not managed by this hook")
+                clean()
+                dest.mkdir(parents=True)
+                marker.touch()
+                for n,p in zip(NAMES,files):
+                    shutil.copyfile(tmp/(n+".ko"), p)
+                sp.run(["depmod","-a",k],check=True)
+                if not selected():
+                    raise ValueError("depmod selected a different module")
+                if Path("/boot/initrd.img-"+k).exists():
+                    sp.run(["update-initramfs","-u","-k",k],check=True)
+                conf.parent.mkdir(parents=True,exist_ok=True)
+                conf.symlink_to(BASE/"main.conf")
+                marker.write_text("\n".join(identity+[digest(p) for p in files])+"\n")
+            failure.unlink(missing_ok=True)
+            print(f"CM749: installed matched Bluetooth modules and dual-mode configuration for {k}",flush=True)
+        except Exception as exc:
+            if mode == "check":
+                raise
+            had_override = (dest/".cm749").is_file()
+            clean()
+            if had_override and root.is_dir():
+                sp.run(["depmod","-a",k],check=False)
+                if Path("/boot/initrd.img-"+k).exists():
+                    sp.run(["update-initramfs","-u","-k",k],check=False)
+            message = f"CM749 build failed for {k}: {exc}. See {state}/build.log. Kernel updates continue."
+            failure.write_text(message+"\n")
+            print(message,file=sys.stderr,flush=True)
+            sp.run(["logger","-p","user.err","-t","cm749",message],check=False)
+            if mode != "hook":
+                raise
+
+if __name__ == "__main__":
+    k, mode = sys.argv[1:]
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+-[0-9]+-generic",k) or mode not in ("check","hook","retry","remove"):
+        sys.exit("invalid kernel or operation")
+    main(k,mode)
