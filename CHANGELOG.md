@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- **Linux 7.3 and newer.** `drivers/bluetooth/btusb.c` was split into `btusb_main.c`
+  (and other `btusb_*.c` files), so the bundled patches failed with
+  `target drivers/bluetooth/btusb.c not found`. When the exact file is missing,
+  a patch now resolves to its `<stem>_main.<ext>` counterpart; on 7.3.8 the
+  device/continuation hunks are already upstream and only the LE Coded PHY hunk
+  is applied, to `btusb_main.c`.
+
 ## 0.4.0 — Fix for the firmware hang during LE scans
 
 ### Added
