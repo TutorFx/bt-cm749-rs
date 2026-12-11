@@ -287,19 +287,40 @@ fn find_inserted_block(lines: &[String], hunk: &Hunk, floor: usize) -> Option<(u
 pub fn resolve_target(fp: &FilePatch, dir: &Path) -> Option<PathBuf> {
     let candidates = [&fp.new_path, &fp.old_path];
     let depth = candidates.iter().map(|p| p.split('/').count()).max().unwrap_or(0);
-    let order = [3, 1, 0].into_iter().chain(2..depth);
-    for strip in order {
+    let strips: Vec<usize> = [3, 1, 0].into_iter().chain(2..depth).collect();
+    let rel_for = |path: &str, strip: usize| -> Option<PathBuf> {
+        if path == "/dev/null" {
+            return None;
+        }
+        let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        if strip >= parts.len() || parts[strip..].iter().any(|p| *p == ".." || *p == ".") {
+            return None;
+        }
+        Some(parts[strip..].iter().collect())
+    };
+    for &strip in &strips {
         for path in candidates {
-            if path == "/dev/null" {
-                continue;
-            }
-            let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-            if strip >= parts.len() || parts[strip..].iter().any(|p| *p == ".." || *p == ".") {
-                continue;
-            }
-            let rel: PathBuf = parts[strip..].iter().collect();
+            let Some(rel) = rel_for(path, strip) else { continue };
             if dir.join(&rel).is_file() {
                 return Some(rel);
+            }
+        }
+    }
+    // Linux 7.3 split `drivers/bluetooth/btusb.c` into `btusb_main.c` and
+    // `btusb_*.c`. A patch written for the old single file still applies to
+    // the main part, so try `<stem>_main.<ext>` when the exact file is absent.
+    for &strip in &strips {
+        for path in candidates {
+            let Some(rel) = rel_for(path, strip) else { continue };
+            let Some(name) = rel.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Some((stem, ext)) = name.rsplit_once('.') else {
+                continue;
+            };
+            let main = rel.with_file_name(format!("{stem}_main.{ext}"));
+            if dir.join(&main).is_file() {
+                return Some(main);
             }
         }
     }
@@ -472,6 +493,30 @@ mod tests {
         let evil =
             FilePatch { old_path: "a/../../etc/passwd".into(), new_path: "b/../../etc/passwd".into(), hunks: vec![] };
         assert_eq!(resolve_target(&evil, dir.path()), None);
+    }
+
+    #[test]
+    fn resolves_split_btusb_main_source() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("btusb_main.c"), "").unwrap();
+        let fp = FilePatch {
+            old_path: "a/drivers/bluetooth/btusb.c".into(),
+            new_path: "b/drivers/bluetooth/btusb.c".into(),
+            hunks: vec![],
+        };
+        assert_eq!(resolve_target(&fp, dir.path()), Some(PathBuf::from("btusb_main.c")));
+    }
+
+    #[test]
+    fn split_fallback_ignores_other_btusb_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("btusb_mtk.c"), "").unwrap();
+        let fp = FilePatch {
+            old_path: "a/drivers/bluetooth/btusb.c".into(),
+            new_path: "b/drivers/bluetooth/btusb.c".into(),
+            hunks: vec![],
+        };
+        assert_eq!(resolve_target(&fp, dir.path()), None);
     }
 
     #[test]
